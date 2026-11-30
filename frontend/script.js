@@ -78,6 +78,8 @@ let estadoSistema = {
     hechosPersonalizados: {},
     reglasAprendidas: [],
     menuDelDia: null,
+    totalReglasOperativas: 31,
+    totalReglasPlatos: 12,
 };
 
 let entrevista = {
@@ -158,7 +160,7 @@ function actualizarCabecera() {
     const cantAprendidas = estadoSistema.reglasAprendidas.length;
     const counterEl = document.getElementById("rules-counter");
     if (counterEl) {
-        counterEl.textContent = `31 reglas operativas + 11 de platos + ${cantAprendidas} aprendidas`;
+        counterEl.textContent = `${estadoSistema.totalReglasOperativas} reglas operativas + ${estadoSistema.totalReglasPlatos} de platos + ${cantAprendidas} aprendidas`;
     }
 
     const pillEl = document.getElementById("menu-status-pill");
@@ -236,6 +238,12 @@ async function sincronizarEstadoServidor() {
 
         estadoSistema.hechosPersonalizados = hechosPers;
         estadoSistema.reglasAprendidas = reglasFiltradas;
+        if (typeof data.total_reglas_operativas === "number") {
+            estadoSistema.totalReglasOperativas = data.total_reglas_operativas;
+        }
+        if (typeof data.total_reglas_platos === "number") {
+            estadoSistema.totalReglasPlatos = data.total_reglas_platos;
+        }
         if (data.menu_del_dia) {
             estadoSistema.menuDelDia = data.menu_del_dia;
             try {
@@ -1010,7 +1018,13 @@ async function enviarRespuestasAlMotor() {
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify(entrevista.respuestas),
         });
+        if (!res.ok) {
+            throw new Error(`Error HTTP ${res.status}`);
+        }
         const menu = await res.json();
+        if (!menu || !Array.isArray(menu.platos)) {
+            throw new Error("Respuesta inválida del servidor");
+        }
         estadoSistema.menuDelDia = menu;
         try {
             localStorage.setItem("chefbot_menu_del_dia", JSON.stringify(menu));
@@ -1236,53 +1250,67 @@ async function guardarAprendizaje(btnEl) {
         btnEl.style.opacity = "0.65";
     }
 
-    const res = await fetch("/api/aprender", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-            condicion_codigo: codigo,
-            condicion_descripcion: descCond,
-            es_hecho_nuevo: esNuevo,
-            nombre_plato: nombrePlato,
-            categoria: categoria,
-            tiempo_estimado: tiempo,
-            descripcion_plato: descPlato,
-            consejo_cocina: tip,
-        }),
-    });
+    try {
+        const res = await fetch("/api/aprender", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+                condicion_codigo: codigo,
+                condicion_descripcion: descCond,
+                es_hecho_nuevo: esNuevo,
+                nombre_plato: nombrePlato,
+                categoria: categoria,
+                tiempo_estimado: tiempo,
+                descripcion_plato: descPlato,
+                consejo_cocina: tip,
+            }),
+        });
 
-    const data = await res.json();
-    if (data && data.regla && data.regla.id) {
+        const data = await res.json();
+        if (!res.ok || !data || !data.ok || !data.regla) {
+            throw new Error(data?.error || `Error HTTP ${res.status}`);
+        }
+
         // Quitar este ID de la lista de eliminados en localStorage para que nunca quede oculto
         desmarcarReglaEliminadaLocal(data.regla.id);
-    }
-    await sincronizarEstadoServidor();
+        await sincronizarEstadoServidor();
 
-    agregarBurbuja(
-        "bot",
-        `
-        <div class="section-heading"><span class="svg-badge svg-badge-success">${SVG.checkCircle}</span><span>Conocimiento aprendido e integrado al motor y a motor.py</span></div>
-        <div style="margin-top:8px;">
-            • <b>Identificador de Regla:</b> <code>${escaparHtml(data.regla.id)}</code><br>
-            • <b>Antecedente (SI):</b> <code>${escaparHtml(data.regla.condicion_codigo)}</code> (<i>${escaparHtml(data.regla.condicion_descripcion)}</i>)<br>
-            • <b>Consecuente (ENTONCES):</b> Recomendar <b>${escaparHtml(data.regla.nombre_plato)}</b> (<i>${escaparHtml(data.regla.categoria)}</i>)
-        </div>
-        <p style="margin-top:8px;">Ya quedó guardada en la <b>Base Aprendida (Opción 6)</b> y escrita como regla <code>@Rule</code> en <code>motor.py</code>.</p>
-        `
-    );
+        agregarBurbuja(
+            "bot",
+            `
+            <div class="section-heading"><span class="svg-badge svg-badge-success">${SVG.checkCircle}</span><span>Conocimiento aprendido e integrado al motor y a motor.py</span></div>
+            <div style="margin-top:8px;">
+                • <b>Identificador de Regla:</b> <code>${escaparHtml(data.regla.id)}</code><br>
+                • <b>Antecedente (SI):</b> <code>${escaparHtml(data.regla.condicion_codigo)}</code> (<i>${escaparHtml(data.regla.condicion_descripcion)}</i>)<br>
+                • <b>Consecuente (ENTONCES):</b> Recomendar <b>${escaparHtml(data.regla.nombre_plato)}</b> (<i>${escaparHtml(data.regla.categoria)}</i>)
+            </div>
+            <p style="margin-top:8px;">Ya quedó guardada en la <b>Base Aprendida (Opción 6)</b> y escrita como regla <code>@Rule</code> en <code>motor.py</code>.</p>
+            `
+        );
+    } catch (err) {
+        if (btnEl) {
+            btnEl.disabled = false;
+            btnEl.style.opacity = "1";
+        }
+        agregarBurbuja(
+            "bot",
+            `<div class="section-heading"><span class="svg-badge svg-badge-amber">${SVG.alertTriangle}</span><span>No se pudo guardar el conocimiento</span></div>
+            <p style="margin-top:6px;">${escaparHtml(err?.message || "Error al comunicarse con el servidor.")}</p>`
+        );
+    }
 }
 
 async function borrarReglaAprendidaUI(reglaId) {
     registrarReglaEliminadaLocal(reglaId);
     try {
-        await fetch(`/api/aprender/${encodeURIComponent(reglaId)}`, { method: "DELETE" });
-    } catch (_) {}
-    try {
-        await fetch("/api/aprender/eliminar", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ id: reglaId }),
-        });
+        const res = await fetch(`/api/aprender/${encodeURIComponent(reglaId)}`, { method: "DELETE" });
+        if (!res.ok) {
+            await fetch("/api/aprender/eliminar", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ id: reglaId }),
+            });
+        }
     } catch (_) {}
     await sincronizarEstadoServidor();
     agregarBurbuja(

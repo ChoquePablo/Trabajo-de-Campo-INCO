@@ -6,7 +6,7 @@ Sistema Basado en Conocimiento (SBC) desarrollado para asistir en la **toma de d
 
 ## Cómo Ejecutar el Programa
 
-El proyecto utiliza un servidor web nativo de Python (`app.py`) que sirve la interfaz **HTML5 + CSS3 + JavaScript** y se conecta directamente con el motor de inferencia **`Experta`** (`motor.py`).
+El proyecto utiliza un servidor web nativo de Python (`app.py`) que sirve la interfaz **HTML5 + CSS3 + JavaScript** y coordina la **Base de Hechos** (`base_hechos.py`) con el **Motor de Inferencia `Experta`** (`motor.py`).
 
 ### 1. Comando estándar (si Python está en el `PATH`)
 
@@ -53,10 +53,12 @@ pip install experta
 
 ```text
 Trabajo-de-Campo-INCO/
-├── app.py                        # Servidor HTTP y API REST que conecta el frontend con motor.py
-├── motor.py                      # Motor de inferencia Experta (31 reglas), catálogo de platos y aprendizaje
+├── app.py                        # Servidor HTTP y API REST que coordina base_hechos.py y motor.py
+├── base_hechos.py                # Base de Hechos, Memoria de Trabajo, catálogo A-AO y explicaciones
+├── motor.py                      # Motor de inferencia Experta (31 reglas operativas, 12 de platos y aprendidas)
+├── validar_sistema.py            # Suite de pruebas automáticas para verificar todo el sistema
 ├── conocimiento_aprendido.json   # Base de datos JSON generada dinámicamente con hechos/platos aprendidos
-├── asistenteGastronomico.py      # Script base inicial de prueba en consola
+├── asistenteGastronomico.py      # Script base de prueba en consola
 ├── README.md                     # Documentación del proyecto
 └── frontend/
     ├── index.html                # Estructura de la aplicación web responsiva
@@ -67,11 +69,12 @@ Trabajo-de-Campo-INCO/
 ### Flujo de comunicación:
 1. **`frontend/script.js`** captura las respuestas de la experta en la entrevista paso a paso o los comandos del usuario (`1` al `6`) y envía peticiones HTTP JSON al servidor local.
 2. **`app.py`** expone los endpoints:
-   - `GET /api/estado`: Devuelve las reglas aprendidas y el menú del día activo.
-   - `POST /api/recomendar`: Traduce las respuestas a hechos iniciales (`Hecho(codigo=...)`), ejecuta `AsesorVirtualGastronomico.run()` y devuelve los platillos recomendados, platos descartados, consejos operativos y la traza de inferencia.
+   - `GET /api/estado`: Devuelve las reglas aprendidas, totales de reglas y el menú del día activo.
+   - `POST /api/recomendar`: Construye la `BaseDeHechos` con las respuestas de la jornada, ejecuta `AsesorVirtualGastronomico.run()` y devuelve los platillos recomendados, platos descartados, consejos operativos y la traza de inferencia.
    - `DELETE /api/menu`: Limpia el menú del día activo.
-   - `POST /api/aprender`: Registra nuevos hechos y platillos en `conocimiento_aprendido.json`.
-3. **`motor.py`** procesa el encadenamiento hacia adelante (*forward chaining*) sobre las **31 reglas de producción (`R1`–`R31`)** más las **reglas aprendidas (`RA1+`)** y construye la carta de platillos con `construir_menu_recomendado()`.
+   - `POST /api/aprender`: Registra nuevos hechos y platillos en `conocimiento_aprendido.json` y en `motor.py`.
+3. **`base_hechos.py`** define las estructuras `Fact` de `Experta`, el catálogo de hechos `A`–`AO`, la gestión de la Memoria de Trabajo (`BaseDeHechos`) y la interpretación de hechos deducidos (`construir_menu_recomendado()`).
+4. **`motor.py`** procesa el encadenamiento hacia adelante (*forward chaining*) sobre las **31 reglas operativas (`R1`–`R31`)**, las **12 reglas de selección de platos (`R33`–`R43` + `R18`)** y las **reglas aprendidas (`RA1+`)**.
 
 ---
 

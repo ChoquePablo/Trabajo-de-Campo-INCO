@@ -1,84 +1,79 @@
-import collections
-import collections.abc
+"""
+Módulo del Motor de Inferencia del Sistema Experto Gastronómico.
+
+Contiene la lógica de inferencia con encadenamiento hacia adelante (`Experta`),
+las reglas de producción (`R1`–`R31`, `R33`–`R43` y `RA1+`) y la sincronización
+de reglas aprendidas. La Base de Hechos y la Memoria de Trabajo están separadas
+en `base_hechos.py`.
+"""
+
 import json
 import os
+import threading
+
+from base_hechos import (
+    ARCHIVO_APRENDIZAJE,
+    DESCRIPCION_HECHOS,
+    HECHOS_BASE_ORIGINALES,
+    BaseDeHechos,
+    Hecho,
+    MenuPrincipalDefinido,
+    MenuSugerido,
+    PlatoUsado,
+    aplicar_parche_compatibilidad_experta,
+    cargar_conocimiento_aprendido,
+    construir_menu_recomendado,
+    extraer_codigos_hechos_validos,
+    guardar_conocimiento_aprendido,
+    limpiar_hechos_personalizados_huerfanos,
+    obtener_catalogo_hechos_completo,
+    registrar_hecho_personalizado,
+)
 
 # Parche de compatibilidad para Experta en Python 3.10+
-collections.Mapping = collections.abc.Mapping
-collections.MutableMapping = collections.abc.MutableMapping
-collections.Iterable = collections.abc.Iterable
-collections.MutableSet = collections.abc.MutableSet
-collections.Callable = collections.abc.Callable
+aplicar_parche_compatibilidad_experta()
 
-from experta import *
+from experta import AND, NOT, OR, KnowledgeEngine, Rule  # noqa: E402
 
-ARCHIVO_APRENDIZAJE = os.path.join(os.path.dirname(__file__), "conocimiento_aprendido.json")
+TOTAL_REGLAS_OPERATIVAS = 31
+TOTAL_REGLAS_PLATOS = 12
 
-# Catálogo completo de hechos del dominio (Base de Hechos)
-DESCRIPCION_HECHOS = {
-    "A": "Es Lunes, Martes o Miércoles",
-    "B": "Hay oferta de cortes de carne (pieza entera) en el frigorífico",
-    "C": "El clima es frío",
-    "D": "Se compra la pieza de carne entera",
-    "E": "Se clasifica como un ingrediente versátil",
-    "F": "Se planifican al menos dos platos diferentes (ej. guiso y bifes)",
-    "G": "La ayudante de cocina avisa que no asiste",
-    "H": "La cocina, espacios y ollas NO están limpios a primera hora",
-    "I": "Se retrasa el inicio de la elaboración (Lucía debe limpiar sola)",
-    "J": "El menú planificado requiere demasiado tiempo de elaboración relativo",
-    "K": "Se descarta el menú diario estándar (ej. el guiso)",
-    "L": "Se activa el protocolo de contingencia por imprevisto/demora",
-    "M": "Se congela la carne un poco para filetear y reducir desperdicios",
-    "N": "Se filetea la carne en la cocina",
-    "O": "Se preparan minutas de cocción rápida",
-    "P": "Se necesita preparar arroz para tener de reserva en la heladera",
-    "Q": "No se le agrega cebolla ni verduras frescas al arroz",
-    "R": "El margen de ganancia aumenta",
-    "S": "El cliente recibe el menú rápido y no se echa a perder la guarnición",
-    "T": "El clima es cálido / verano",
-    "U": "Se descartan menús calientes",
-    "V": "Se sugieren comidas frescas",
-    "W": "El cliente tiene restricciones alimentarias",
-    "Y": "Se prepara menú paralelo básico",
-    "Z": "Se ofrece un plato de entrada rápido (sopa)",
-    "AA": "Se sugiere al cliente agendar el número para reservar por mensaje",
-    "AB": "Se enciende la plancha o freidora de forma anticipada",
-    "AC": "Se inicia una charla con el cliente para distraerlo mientras se cocina",
-    "AD": "Se planifica un plato de olla de alto volumen (ej. Locro)",
-    "AE": "Se ocupan todas las hornallas de la cocina simultáneamente",
-    "AF": "Se observa el precio de los vegetales en el mercado",
-    "AG": "Se compra y reserva esa verdura si el precio es bajo",
-    "AH": "Se deshuesa/prepara una parte para el menú actual (ej. pechuga para suprema)",
-    "AI": "Se guarda otra parte de la pieza para el menú del día siguiente (ej. cuartos traseros)",
-    "AJ": "Aumenta la demanda de platos de olla (guisos, lentejas, locro)",
-    "AK": "Se descartan las comidas frías o la milanesa estándar como menú principal",
-    "AL": "Se utiliza equipamiento de gran volumen (ollas grandes)",
-    "AM": "Se calcula un rendimiento masivo (entre 50 y 70 platos por preparación)",
-    "AO": "Se aprovechan cortes de oferta con hueso específicos para caldos (ej. osobuco/puchero)",
-}
-
-
-# Conjunto inmutable de códigos de hechos originales de la Actividad 4
-HECHOS_BASE_ORIGINALES = frozenset(DESCRIPCION_HECHOS.keys())
+_LOCK_APRENDIZAJE = threading.Lock()
 
 
 # ========================================================
 # PERSISTENCIA DE APRENDIZAJE CONTINUO
 # ========================================================
-def cargar_conocimiento_aprendido():
-    """Carga los hechos, reglas y platos aprendidos dinámicamente desde disco."""
-    if not os.path.exists(ARCHIVO_APRENDIZAJE):
-        return {"hechos_personalizados": {}, "reglas_platos": []}
-    try:
-        with open(ARCHIVO_APRENDIZAJE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-            if "hechos_personalizados" not in data:
-                data["hechos_personalizados"] = {}
-            if "reglas_platos" not in data:
-                data["reglas_platos"] = []
-            return data
-    except Exception:
-        return {"hechos_personalizados": {}, "reglas_platos": []}
+def _generar_codigo_regla_aprendida(regla):
+    """Construye las líneas Python del método `@Rule` para una regla aprendida."""
+    rid = regla["id"]
+    fn_name = f"{rid.lower()}_plato_aprendido"
+    cond = regla["condicion_codigo"]
+    plato = regla["nombre_plato"]
+    guarnicion = regla["descripcion_plato"]
+    cat = f"{regla['categoria']} (Aprendido)"
+    motivo = f"Condición [{cond}] ({regla['condicion_descripcion']})"
+    tiempo = regla.get("tiempo_estimado", "25 min")
+    tip = regla.get("consejo_cocina") or motivo
+
+    return [
+        "",
+        f"    @Rule(Hecho(codigo={json.dumps(cond, ensure_ascii=False)}), salience=-25)",
+        f"    def {fn_name}(self):",
+        "        self._recomendar_menu(",
+        f"            {json.dumps(rid, ensure_ascii=False)},",
+        f"            plato={json.dumps(plato, ensure_ascii=False)},",
+        f"            guarnicion={json.dumps(guarnicion, ensure_ascii=False)},",
+        f"            categoria={json.dumps(cat, ensure_ascii=False)},",
+        f"            motivo={json.dumps(motivo, ensure_ascii=False)},",
+        "            es_principal=False,",
+        '            icono="sparkle",',
+        f"            tiempo={json.dumps(tiempo, ensure_ascii=False)},",
+        '            rendimiento="Personalizado por Lucía",',
+        f"            tip={json.dumps(tip, ensure_ascii=False)},",
+        "            prioridad=-25,",
+        "        )",
+    ]
 
 
 def sincronizar_reglas_aprendidas_en_codigo(data):
@@ -102,35 +97,12 @@ def sincronizar_reglas_aprendidas_en_codigo(data):
     lineas_bloque = [marcador_ini]
     reglas = data.get("reglas_platos", [])
     if not reglas:
-        lineas_bloque.append("    # (Cuando agregues un plato en la Opción 5, su regla @Rule se escribirá aquí automáticamente)")
+        lineas_bloque.append(
+            "    # (Cuando agregues un plato en la Opción 5, su regla @Rule se escribirá aquí automáticamente)"
+        )
     else:
         for r in reglas:
-            rid = r["id"]
-            fn_name = f"{rid.lower()}_plato_aprendido"
-            cond = r["condicion_codigo"]
-            plato = r["nombre_plato"]
-            guarnicion = r["descripcion_plato"]
-            cat = f"{r['categoria']} (Aprendido)"
-            motivo = f"Condición [{cond}] ({r['condicion_descripcion']})"
-            tiempo = r.get("tiempo_estimado", "25 min")
-            tip = r.get("consejo_cocina") or motivo
-
-            lineas_bloque.append("")
-            lineas_bloque.append(f"    @Rule(Hecho(codigo={json.dumps(cond, ensure_ascii=False)}), salience=-25)")
-            lineas_bloque.append(f"    def {fn_name}(self):")
-            lineas_bloque.append("        self._recomendar_menu(")
-            lineas_bloque.append(f"            {json.dumps(rid, ensure_ascii=False)},")
-            lineas_bloque.append(f"            plato={json.dumps(plato, ensure_ascii=False)},")
-            lineas_bloque.append(f"            guarnicion={json.dumps(guarnicion, ensure_ascii=False)},")
-            lineas_bloque.append(f"            categoria={json.dumps(cat, ensure_ascii=False)},")
-            lineas_bloque.append(f"            motivo={json.dumps(motivo, ensure_ascii=False)},")
-            lineas_bloque.append("            es_principal=False,")
-            lineas_bloque.append('            icono="sparkle",')
-            lineas_bloque.append(f"            tiempo={json.dumps(tiempo, ensure_ascii=False)},")
-            lineas_bloque.append('            rendimiento="Personalizado por Lucía",')
-            lineas_bloque.append(f"            tip={json.dumps(tip, ensure_ascii=False)},")
-            lineas_bloque.append("            prioridad=-25,")
-            lineas_bloque.append("        )")
+            lineas_bloque.extend(_generar_codigo_regla_aprendida(r))
 
     lineas_bloque.append(marcador_fin)
     nuevo_bloque = "\n".join(lineas_bloque)
@@ -141,6 +113,18 @@ def sincronizar_reglas_aprendidas_en_codigo(data):
 
     with open(ruta_motor, "w", encoding="utf-8") as f:
         f.write(nuevo_codigo)
+
+
+def _calcular_siguiente_id_regla(data):
+    """Calcula un ID incremental único que nunca se reutiliza aunque se borren reglas."""
+    max_num = int(data.get("ultimo_id_num", 0))
+    for r in data.get("reglas_platos", []):
+        rid = r.get("id", "")
+        if rid.startswith("RA") and rid[2:].isdigit():
+            max_num = max(max_num, int(rid[2:]))
+    nuevo_idx = max_num + 1
+    data["ultimo_id_num"] = nuevo_idx
+    return f"RA{nuevo_idx}"
 
 
 def guardar_nuevo_aprendizaje(
@@ -154,92 +138,61 @@ def guardar_nuevo_aprendizaje(
     consejo_cocina,
 ):
     """Guarda un nuevo hecho y/o regla de recomendación de plato en la base aprendida y escribe la @Rule en motor.py."""
-    data = cargar_conocimiento_aprendido()
-    codigo_cond = (condicion_codigo or "C").strip().upper()
+    with _LOCK_APRENDIZAJE:
+        data = cargar_conocimiento_aprendido()
+        codigo_cond = (condicion_codigo or "C").strip().upper()
+        cond_desc_limpia = (condicion_descripcion or "").strip()
 
-    # Proteger los hechos base A-AO para que nunca sean sobreescritos como personalizados
-    if es_hecho_nuevo and codigo_cond and codigo_cond not in HECHOS_BASE_ORIGINALES:
-        desc_limpia = condicion_descripcion.strip() or f"Condición personalizada {codigo_cond}"
-        data["hechos_personalizados"][codigo_cond] = desc_limpia
+        # Proteger los hechos base A-AO para que nunca sean sobreescritos como personalizados
+        if es_hecho_nuevo:
+            registrar_hecho_personalizado(data, codigo_cond, cond_desc_limpia)
 
-    # Calcular ID incremental único que nunca se reutilice aunque se hayan borrado todas las reglas
-    max_num = int(data.get("ultimo_id_num", 0))
-    for r in data["reglas_platos"]:
-        rid = r.get("id", "")
-        if rid.startswith("RA") and rid[2:].isdigit():
-            max_num = max(max_num, int(rid[2:]))
-    nuevo_idx = max_num + 1
-    data["ultimo_id_num"] = nuevo_idx
-    regla_id = f"RA{nuevo_idx}"
+        regla_id = _calcular_siguiente_id_regla(data)
+        catalogo = obtener_catalogo_hechos_completo()
+        desc_final = (
+            catalogo.get(codigo_cond)
+            or data["hechos_personalizados"].get(codigo_cond)
+            or cond_desc_limpia
+            or f"Condición {codigo_cond}"
+        )
 
-    catalogo = obtener_catalogo_hechos_completo()
-    desc_final = catalogo.get(codigo_cond) or data["hechos_personalizados"].get(codigo_cond) or condicion_descripcion.strip()
+        nueva_regla = {
+            "id": regla_id,
+            "condicion_codigo": codigo_cond,
+            "condicion_descripcion": desc_final,
+            "nombre_plato": (nombre_plato or "").strip(),
+            "categoria": (categoria or "Plato Principal").strip(),
+            "descripcion_plato": (descripcion_plato or "").strip(),
+            "tiempo_estimado": (tiempo_estimado or "").strip() or "25 min",
+            "consejo_cocina": (consejo_cocina or "").strip(),
+        }
+        data["reglas_platos"].append(nueva_regla)
 
-    nueva_regla = {
-        "id": regla_id,
-        "condicion_codigo": codigo_cond,
-        "condicion_descripcion": desc_final,
-        "nombre_plato": nombre_plato.strip(),
-        "categoria": categoria,
-        "descripcion_plato": descripcion_plato.strip(),
-        "tiempo_estimado": tiempo_estimado.strip() or "25 min",
-        "consejo_cocina": consejo_cocina.strip(),
-    }
-    data["reglas_platos"].append(nueva_regla)
-
-    with open(ARCHIVO_APRENDIZAJE, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
-
-    sincronizar_reglas_aprendidas_en_codigo(data)
-    return nueva_regla
+        guardar_conocimiento_aprendido(data)
+        sincronizar_reglas_aprendidas_en_codigo(data)
+        return nueva_regla
 
 
 def eliminar_regla_aprendida(regla_id):
     """Elimina una regla aprendida por su ID (o todas si regla_id == 'TODAS'), limpia hechos huérfanos y actualiza motor.py."""
-    data = cargar_conocimiento_aprendido()
-    if regla_id == "TODAS":
-        data["reglas_platos"] = []
-        data["hechos_personalizados"] = {}
-    else:
-        data["reglas_platos"] = [r for r in data["reglas_platos"] if r.get("id") != regla_id]
-        codigos_en_uso = {r.get("condicion_codigo") for r in data["reglas_platos"]}
-        data["hechos_personalizados"] = {
-            k: v for k, v in data.get("hechos_personalizados", {}).items() if k in codigos_en_uso
-        }
-    with open(ARCHIVO_APRENDIZAJE, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
+    with _LOCK_APRENDIZAJE:
+        data = cargar_conocimiento_aprendido()
+        if regla_id == "TODAS":
+            data["reglas_platos"] = []
+            data["hechos_personalizados"] = {}
+        else:
+            data["reglas_platos"] = [
+                r for r in data["reglas_platos"] if r.get("id") != regla_id
+            ]
+            limpiar_hechos_personalizados_huerfanos(data)
 
-    sincronizar_reglas_aprendidas_en_codigo(data)
-
-
-def obtener_catalogo_hechos_completo():
-    """Devuelve DESCRIPCION_HECHOS fusionado únicamente con los hechos de condición aprendidos (sin códigos PL_X fantasma)."""
-    catalogo = dict(DESCRIPCION_HECHOS)
-    aprendido = cargar_conocimiento_aprendido()
-    catalogo.update(aprendido.get("hechos_personalizados", {}))
-    return catalogo
+        guardar_conocimiento_aprendido(data)
+        sincronizar_reglas_aprendidas_en_codigo(data)
 
 
-class Hecho(Fact):
-    """Clase base que representa los hechos en la memoria de trabajo."""
-    pass
-
-
-class MenuSugerido(Fact):
-    """Representa un plato concreto recomendado por una regla del motor."""
-    pass
-
-
-class PlatoUsado(Fact):
-    """Registra platos ya asignados anteriormente para evitar repeticiones (rotación)."""
-    pass
-
-
-class MenuPrincipalDefinido(Fact):
-    """Bandera en memoria de trabajo para asegurar la selección del plato principal según salience."""
-    pass
-
-
+# ========================================================
+# MOTOR DE INFERENCIA (KNOWLEDGE ENGINE + REGLAS @Rule)
+# ========================================================
 class AsesorVirtualGastronomico(KnowledgeEngine):
     def __init__(self):
         super().__init__()
@@ -255,6 +208,12 @@ class AsesorVirtualGastronomico(KnowledgeEngine):
         self.recomendaciones = []
         self.menus_sugeridos = []
         self.platos_aprendidos_disparados = []
+
+    def cargar_base_hechos(self, base_hechos: BaseDeHechos):
+        """Reinicia el motor y declara en la memoria de trabajo los hechos de BaseDeHechos."""
+        self.reset()
+        for instancia_fact in base_hechos.obtener_instancias_experta():
+            self.declare(instancia_fact)
 
     def cargar_platos_usados(self, platos):
         """Declara en la memoria de trabajo los platos ya usados para que las reglas R33-R43 roten el menú."""
@@ -313,21 +272,10 @@ class AsesorVirtualGastronomico(KnowledgeEngine):
 
     def obtener_hechos_finales(self):
         """Devuelve la lista limpia de códigos de hechos en la memoria de trabajo (sin códigos PL_X artificiales)."""
-        catalogo_valido = obtener_catalogo_hechos_completo()
-        return [
-            fact["codigo"]
-            for fact in self.facts.values()
-            if "codigo" in fact and fact["codigo"] in catalogo_valido
-        ]
+        return extraer_codigos_hechos_validos(self.facts)
 
-    def run(self, steps=None):
-        """Ejecuta el motor Experta y las reglas aprendidas (sin crear hechos PL_X fantasma en la memoria de trabajo)."""
-        if steps is None:
-            super().run()
-        else:
-            super().run(steps)
-
-        # Evaluar reglas aprendidas que aún no se hayan disparado como @Rule en esta sesión
+    def _evaluar_reglas_aprendidas_en_caliente(self):
+        """Evalúa reglas aprendidas en sesión que aún no se hayan disparado como @Rule compiladas."""
         aprendido = cargar_conocimiento_aprendido()
         hechos_actuales = set(self.obtener_hechos_finales())
         reglas_ya_disparadas = {m["regla"] for m in self.menus_sugeridos}
@@ -336,20 +284,30 @@ class AsesorVirtualGastronomico(KnowledgeEngine):
             rid = regla["id"]
             cond = regla["condicion_codigo"]
             if cond in hechos_actuales and rid not in reglas_ya_disparadas:
+                motivo = f"Condición [{cond}] ({regla['condicion_descripcion']})"
                 self._recomendar_menu(
                     rid,
                     plato=regla["nombre_plato"],
                     guarnicion=regla["descripcion_plato"],
                     categoria=f"{regla['categoria']} (Aprendido)",
-                    motivo=f"Condición [{cond}] ({regla['condicion_descripcion']})",
+                    motivo=motivo,
                     es_principal=False,
                     icono="sparkle",
                     tiempo=regla.get("tiempo_estimado", "25 min"),
                     rendimiento="Personalizado por Lucía",
-                    tip=regla.get("consejo_cocina") or f"Activado por condición {cond}.",
+                    tip=regla.get("consejo_cocina") or motivo,
                     prioridad=-25,
                 )
+                self.platos_aprendidos_disparados.append(rid)
                 reglas_ya_disparadas.add(rid)
+
+    def run(self, steps=None):
+        """Ejecuta el motor Experta y las reglas aprendidas (sin crear hechos PL_X fantasma en la memoria de trabajo)."""
+        if steps is None:
+            super().run()
+        else:
+            super().run(steps)
+        self._evaluar_reglas_aprendidas_en_caliente()
 
     # ========================================================
     # RAMA 1: INICIO DE SEMANA Y OFERTA DE CARNE (A + B -> D)
@@ -970,210 +928,3 @@ class AsesorVirtualGastronomico(KnowledgeEngine):
     # [INICIO_REGLAS_APRENDIDAS_CODIGO]
     # (Cuando agregues un plato en la Opción 5, su regla @Rule se escribirá aquí automáticamente)
     # [FIN_REGLAS_APRENDIDAS_CODIGO]
-
-
-# ========================================================
-# GENERADOR DE MENÚ DE PLATOS Y RECOMENDACIONES EXPERTAS
-# ========================================================
-def construir_menu_recomendado(hechos_fin, platos_aprendidos=None, hechos_iniciales=None, menus_reglas=None):
-    """
-    Convierte los hechos inferidos y los platos decididos por las reglas R33-R43 en:
-    1. Platillos concretos recomendados por las reglas del motor para el menú del día.
-    2. Recomendaciones operativas completas de la experta (compras, fileteado/congelado,
-       conservación, equipamiento, tiempos y atención al cliente).
-    3. Platos descartados y el motivo según las reglas.
-    """
-    h = set(hechos_fin)
-    h_in = set(hechos_iniciales or [])
-    platos = []
-    descartados = []
-    tips_operativos = []
-    recomendaciones_experta = {
-        "insumos_y_cortes": [],
-        "cocina_y_equipamiento": [],
-        "clientes_y_servicio": [],
-    }
-
-    # --------------------------------------------------------
-    # A. PLATILLOS DECIDIDOS POR REGLAS DEL MOTOR (R33 - R43)
-    # --------------------------------------------------------
-    hay_falta_de_tiempo = bool({"G", "H", "I", "J", "K", "L"} & h)
-
-    if menus_reglas:
-        for m in menus_reglas:
-            platos.append(
-                {
-                    "nombre": m.get("nombre") or f"{m['plato']} — {m['guarnicion']}",
-                    "plato": m["plato"],
-                    "guarnicion": m["guarnicion"],
-                    "es_principal": m.get("es_principal", True),
-                    "icono": m.get("icono", "utensils"),
-                    "categoria": m["categoria"],
-                    "tiempo": m.get("tiempo", "25 min"),
-                    "rendimiento": m.get("rendimiento", "35 a 45 viandas"),
-                    "descripcion": m.get("descripcion") or f"Plato: {m['plato']}. Guarnición: {m['guarnicion']}. ({m['motivo']})",
-                    "tip": m.get("tip") or m["motivo"],
-                    "regla_origen": m["regla"],
-                }
-            )
-
-    if ("AD" in h or "AJ" in h) and hay_falta_de_tiempo:
-        descartados.append(
-            "<b>Platos de olla de larga cocción (Puchero R35, Guiso R36, Locro R37) descartados hoy por demora:</b> "
-            "aunque hace frío (C), el retraso en cocina / falta de ayudante activa las reglas de contingencia (R33/R34) "
-            "priorizando minutas rápidas con arroz de reserva y sopa caliente de entrada."
-        )
-
-    # --------------------------------------------------------
-    # B. RECOMENDACIONES DE LA EXPERTA (TODOS LOS HECHOS DEDUCIDOS)
-    # --------------------------------------------------------
-
-    # 1. Compras, Fileteado, Congelado y Conservación de Insumos
-    if "D" in h:
-        recomendaciones_experta["insumos_y_cortes"].append(
-            {"regla": "R1", "hecho": "D", "texto": "Comprar la pieza de carne entera en el frigorífico aprovechando que es inicio de semana (Lun-Mié) y hay oferta."}
-        )
-    if "E" in h:
-        recomendaciones_experta["insumos_y_cortes"].append(
-            {"regla": "R2", "hecho": "E", "texto": "Clasificar la pieza comprada como un 'ingrediente versátil' apto para múltiples preparaciones."}
-        )
-    if "F" in h:
-        recomendaciones_experta["insumos_y_cortes"].append(
-            {"regla": "R3", "hecho": "F", "texto": "Planificar al menos dos platos diferentes a partir de la pieza (ej. guiso y bifes)."}
-        )
-    if "M" in h:
-        recomendaciones_experta["insumos_y_cortes"].append(
-            {"regla": "R9", "hecho": "M", "texto": "Congelar la carne un poco antes de cortarla para facilitar el fileteado y reducir desperdicios."}
-        )
-    if "N" in h:
-        recomendaciones_experta["insumos_y_cortes"].append(
-            {"regla": "R10", "hecho": "N", "texto": "Filetear la carne directamente en la cocina."}
-        )
-    if "R" in h:
-        recomendaciones_experta["insumos_y_cortes"].append(
-            {"regla": "R14", "hecho": "R", "texto": "Aprovechar el rendimiento del fileteado propio: el margen de ganancia aumenta."}
-        )
-    if "AH" in h or "AI" in h:
-        recomendaciones_experta["insumos_y_cortes"].append(
-            {"regla": "R26", "hecho": "AH + AI", "texto": "Deshuesar/preparar una parte para el menú actual (ej. pechuga para suprema) y guardar/freezar otra parte para el menú del día siguiente (ej. cuartos traseros)."}
-        )
-    if "P" in h:
-        recomendaciones_experta["insumos_y_cortes"].append(
-            {"regla": "R12", "hecho": "P", "texto": "Preparar arroz blanco para tener de reserva en la heladera."}
-        )
-    if "Q" in h:
-        recomendaciones_experta["insumos_y_cortes"].append(
-            {"regla": "R13", "hecho": "Q", "texto": "NO agregar cebolla ni verduras frescas al arroz de reserva para que no fermente ni se eche a perder."}
-        )
-    if "AO" in h:
-        recomendaciones_experta["insumos_y_cortes"].append(
-            {"regla": "R31", "hecho": "AO", "texto": "Aprovechar cortes de oferta con hueso específicos para caldos y sopas (ej. osobuco o puchero)."}
-        )
-    if "AF" in h:
-        recomendaciones_experta["insumos_y_cortes"].append(
-            {"regla": "R24", "hecho": "AF", "texto": "Observar y monitorear el precio de los vegetales en el mercado (ej. espinaca)."}
-        )
-    if "AG" in h:
-        recomendaciones_experta["insumos_y_cortes"].append(
-            {"regla": "R25", "hecho": "AG", "texto": "Comprar y reservar esa verdura si el precio es bajo para asegurar la vianda especial."}
-        )
-
-    # Aviso si marcó oferta de carne (B) pero NO es Lunes-Miércoles (A)
-    if "B" in h_in and "A" not in h_in:
-        recomendaciones_experta["insumos_y_cortes"].append(
-            {
-                "regla": "R1 (Condición A+B)",
-                "hecho": "B sin A",
-                "texto": "Hay oferta de pieza entera (B), pero hoy es Jueves a Domingo (no se cumple A). Según R1, la pieza entera se compra de Lunes a Miércoles para poder usar una parte hoy y guardar el resto para el día siguiente.",
-            }
-        )
-
-    # 2. Organización de Cocina, Equipamiento y Tiempos
-    if "H" in h:
-        recomendaciones_experta["cocina_y_equipamiento"].append(
-            {"regla": "R4", "hecho": "H", "texto": "Atención: la cocina, espacios y ollas NO están limpios a primera hora por ausencia de la ayudante."}
-        )
-    if "I" in h:
-        recomendaciones_experta["cocina_y_equipamiento"].append(
-            {"regla": "R5", "hecho": "I", "texto": "Reorganizar cronograma: se retrasa el inicio de la elaboración porque Lucía debe limpiar sola."}
-        )
-    if "J" in h:
-        recomendaciones_experta["cocina_y_equipamiento"].append(
-            {"regla": "R6", "hecho": "J", "texto": "El menú planificado de varios platos requiere demasiado tiempo de elaboración relativo frente al retraso."}
-        )
-    if "L" in h:
-        recomendaciones_experta["cocina_y_equipamiento"].append(
-            {"regla": "R8", "hecho": "L", "texto": "Activar el protocolo de contingencia por imprevisto/demora en la cocina."}
-        )
-    if "AB" in h:
-        recomendaciones_experta["cocina_y_equipamiento"].append(
-            {"regla": "R20", "hecho": "AB", "texto": "Encender la plancha o freidora de forma anticipada para agilizar la salida de minutas."}
-        )
-    if "AJ" in h:
-        recomendaciones_experta["cocina_y_equipamiento"].append(
-            {"regla": "R27", "hecho": "AJ", "texto": "Prever aumento en la demanda de platos de olla (guisos, lentejas, locro) por el frío."}
-        )
-    if "AD" in h:
-        recomendaciones_experta["cocina_y_equipamiento"].append(
-            {"regla": "R22", "hecho": "AD", "texto": "Planificar un plato de olla de alto volumen (ej. Locro)."}
-        )
-    if "AL" in h:
-        recomendaciones_experta["cocina_y_equipamiento"].append(
-            {"regla": "R29", "hecho": "AL", "texto": "Utilizar equipamiento de gran volumen (ollas grandes)."}
-        )
-    if "AM" in h:
-        recomendaciones_experta["cocina_y_equipamiento"].append(
-            {"regla": "R30", "hecho": "AM", "texto": "Calcular un rendimiento masivo de entre 50 y 70 platos por preparación."}
-        )
-    if "AE" in h:
-        recomendaciones_experta["cocina_y_equipamiento"].append(
-            {"regla": "R23", "hecho": "AE", "texto": "Organizar el espacio previendo que se ocuparán todas las hornallas de la cocina simultáneamente."}
-        )
-
-    # 3. Clientes, Servicio y Entrega
-    if "Z" in h:
-        recomendaciones_experta["clientes_y_servicio"].append(
-            {"regla": "R18", "hecho": "Z", "texto": "Ofrecer un plato de entrada rápido (sopa) al cliente mientras sale el plato principal."}
-        )
-    if "AC" in h:
-        recomendaciones_experta["clientes_y_servicio"].append(
-            {"regla": "R21", "hecho": "AC", "texto": "Iniciar una charla con el cliente en mostrador para distraerlo mientras se termina de cocinar."}
-        )
-    if "S" in h:
-        recomendaciones_experta["clientes_y_servicio"].append(
-            {"regla": "R15", "hecho": "S", "texto": "Entregar el menú rápido al cliente asegurando que no se eche a perder la guarnición."}
-        )
-    if "AA" in h:
-        recomendaciones_experta["clientes_y_servicio"].append(
-            {"regla": "R19", "hecho": "AA", "texto": "Sugerir al cliente agendar el número de contacto para reservar por mensaje en el futuro."}
-        )
-    if "Y" in h:
-        recomendaciones_experta["clientes_y_servicio"].append(
-            {"regla": "R17", "hecho": "Y", "texto": "Preparar un menú paralelo básico adaptado al cliente con restricciones alimentarias."}
-        )
-    if "V" in h:
-        recomendaciones_experta["clientes_y_servicio"].append(
-            {"regla": "R16", "hecho": "V", "texto": "Sugerir activamente comidas frescas a los clientes durante la jornada de calor."}
-        )
-
-    # --------------------------------------------------------
-    # C. PLATOS DESCARTADOS
-    # --------------------------------------------------------
-    if "K" in h:
-        descartados.append("<b>Se descarta el menú diario estándar de cocción larga (ej. el guiso):</b> no dan los tiempos por la limpieza inicial sin ayudante (Regla R7 - Hecho K).")
-    if "U" in h:
-        descartados.append("<b>Se descartan los menús calientes:</b> jornada de clima cálido / verano (Regla R16 - Hecho U).")
-    if "AK" in h and not hay_falta_de_tiempo:
-        descartados.append("<b>Se descartan las comidas frías o la milanesa estándar como menú principal:</b> alta demanda de platos de olla por el frío (Regla R28 - Hecho AK).")
-
-    # Resumen plano en tips_operativos por compatibilidad
-    for grupo in recomendaciones_experta.values():
-        for item in grupo:
-            tips_operativos.append(f"<b>[{item['regla']}]</b> {item['texto']}")
-
-    return {
-        "platos": platos,
-        "descartados": descartados,
-        "tips_operativos": tips_operativos,
-        "recomendaciones_experta": recomendaciones_experta,
-    }

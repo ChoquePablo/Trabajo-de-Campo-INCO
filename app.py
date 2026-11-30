@@ -1,109 +1,122 @@
+"""
+Servidor HTTP local y API REST del Asesor Virtual Gastronómico.
+
+Conecta la interfaz web (`frontend/`) con la **Base de Hechos** (`base_hechos.py`)
+y el **Motor de Inferencia Experta** (`motor.py`).
+"""
+
 import json
 import os
+import threading
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from motor import (
-    AsesorVirtualGastronomico,
-    Hecho,
+
+from base_hechos import (
+    BaseDeHechos,
     cargar_conocimiento_aprendido,
-    guardar_nuevo_aprendizaje,
-    eliminar_regla_aprendida,
     construir_menu_recomendado,
+)
+from motor import (
+    TOTAL_REGLAS_OPERATIVAS,
+    TOTAL_REGLAS_PLATOS,
+    AsesorVirtualGastronomico,
+    eliminar_regla_aprendida,
+    guardar_nuevo_aprendizaje,
 )
 
 FRONTEND_DIR = os.path.join(os.path.dirname(__file__), "frontend")
 PORT = 8000
+CODIGOS_CON_ROTACION = ("C", "T", "G", "L", "A", "B")
 
-# Estado en memoria del menú del día activo y rotación de platos usados (como en ramaAriel)
+_LOCK_ESTADO = threading.Lock()
+
+# Estado en memoria del menú del día activo y rotación de platos principales usados
 ESTADO_SERVIDOR = {
     "menu_del_dia": None,
     "platos_usados": [],
 }
 
 
+def _cayo_en_comodin_por_rotacion(motor, base_hechos, platos_usados):
+    """
+    Detecta si el motor cayó en el plato comodín (R43) únicamente porque ya se
+    habían agotado todos los platos principales disponibles en la rotación actual.
+    """
+    if not platos_usados:
+        return False
+
+    hay_condicion_especifica = any(
+        cod in base_hechos.hechos_iniciales for cod in CODIGOS_CON_ROTACION
+    )
+    if not hay_condicion_especifica:
+        return False
+
+    menus_principales = [
+        menu for menu in motor.menus_sugeridos if menu.get("es_principal")
+    ]
+    return len(menus_principales) == 1 and menus_principales[0].get("regla") == "R43"
+
+
+def _registrar_platos_principales_usados(menus_sugeridos):
+    """Agrega el plato principal recomendado hoy a la lista de rotación."""
+    for menu in menus_sugeridos:
+        plato = menu["plato"]
+        if menu.get("es_principal") and plato not in ESTADO_SERVIDOR["platos_usados"]:
+            ESTADO_SERVIDOR["platos_usados"].append(plato)
+
+
 def procesar_recomendacion(datos):
     """
-    Conecta las respuestas del chatbot HTML/JS con el motor de inferencia Experta
-    en motor.py y devuelve el menú de platos decididos por las reglas R33-R43 y su trazabilidad.
+    Construye la Base de Hechos desde la entrevista, ejecuta el Motor de Inferencia
+    y devuelve el menú recomendado junto con su trazabilidad (XAI).
     """
-    hechos = []
+    with _LOCK_ESTADO:
+        platos_usados = list(ESTADO_SERVIDOR["platos_usados"])
+        base_hechos = BaseDeHechos.desde_entrevista(datos, platos_usados=platos_usados)
 
-    if datos.get("inicio_semana"):
-        hechos.append("A")
-    if datos.get("oferta_carne"):
-        hechos.append("B")
-    if datos.get("clima") == "frio":
-        hechos.append("C")
-    elif datos.get("clima") == "calido":
-        hechos.append("T")
-    if datos.get("equipo") == "falta_ayudante":
-        hechos.append("G")
-    elif datos.get("equipo") == "demora_urgente":
-        hechos.append("L")
-    if datos.get("restriccion"):
-        hechos.append("W")
-
-    for hx in datos.get("hechos_extra", []):
-        if hx not in hechos:
-            hechos.append(hx)
-
-    # Ejecutar motor de inferencia Experta (R1-R31 + Reglas de Platos R33-R43 + Reglas Aprendidas)
-    motor = AsesorVirtualGastronomico()
-    motor.reset()
-    for cod in hechos:
-        motor.declare(Hecho(codigo=cod))
-    motor.cargar_platos_usados(ESTADO_SERVIDOR["platos_usados"])
-    motor.run()
-
-    # Si todos los platos posibles para esta condición ya fueron usados en la rotación,
-    # reiniciar el ciclo de rotación de platos usados y volver a correr para que no caiga siempre en el comodín
-    if (
-        len(motor.menus_sugeridos) == 1
-        and motor.menus_sugeridos[0]["regla"] == "R43"
-        and ESTADO_SERVIDOR["platos_usados"]
-        and any(c in hechos for c in ("C", "T", "G", "L", "A", "B"))
-    ):
-        ESTADO_SERVIDOR["platos_usados"] = []
-        motor.reset()
-        for cod in hechos:
-            motor.declare(Hecho(codigo=cod))
+        motor = AsesorVirtualGastronomico()
+        motor.cargar_base_hechos(base_hechos)
         motor.run()
 
-    # Registrar el plato principal elegido hoy en platos_usados para rotar en la siguiente consulta (como en ramaAriel)
-    for m in motor.menus_sugeridos:
-        if m.get("es_principal") and m["plato"] not in ESTADO_SERVIDOR["platos_usados"]:
-            ESTADO_SERVIDOR["platos_usados"].append(m["plato"])
+        # Si se agotó el ciclo de platos para esta condición, reiniciar rotación y reevaluar
+        if _cayo_en_comodin_por_rotacion(motor, base_hechos, platos_usados):
+            ESTADO_SERVIDOR["platos_usados"] = []
+            base_hechos.reiniciar_rotacion_platos()
+            motor.cargar_base_hechos(base_hechos)
+            motor.run()
 
-    hechos_fin = motor.obtener_hechos_finales()
-    propuesta = construir_menu_recomendado(
-        hechos_fin,
-        motor.platos_aprendidos_disparados,
-        hechos_iniciales=hechos,
-        menus_reglas=motor.menus_sugeridos,
-    )
+        _registrar_platos_principales_usados(motor.menus_sugeridos)
+        hechos_finales = base_hechos.registrar_hechos_finales(motor.facts)
 
-    resultado = {
-        "respuestas": {
-            "inicio_semana": bool(datos.get("inicio_semana")),
-            "clima": datos.get("clima", "templado"),
-            "oferta_carne": bool(datos.get("oferta_carne")),
-            "equipo": datos.get("equipo", "normal"),
-            "restriccion": bool(datos.get("restriccion")),
-            "hechos_extra": list(datos.get("hechos_extra", [])),
-        },
-        "hechos_iniciales": hechos,
-        "hechos_finales": hechos_fin,
-        "traza": list(motor.traza),
-        "recomendaciones": list(motor.recomendaciones),
-        "platos": propuesta["platos"],
-        "descartados": propuesta["descartados"],
-        "tips_operativos": propuesta["tips_operativos"],
-        "recomendaciones_experta": propuesta["recomendaciones_experta"],
-        "contingencia_automatica": ("L" in hechos_fin and "L" not in hechos),
-        "platos_usados_rotacion": list(ESTADO_SERVIDOR["platos_usados"]),
-    }
-    ESTADO_SERVIDOR["menu_del_dia"] = resultado
-    return resultado
+        propuesta = construir_menu_recomendado(
+            hechos_finales,
+            motor.platos_aprendidos_disparados,
+            hechos_iniciales=base_hechos.hechos_iniciales,
+            menus_reglas=motor.menus_sugeridos,
+        )
+
+        resultado = {
+            "respuestas": {
+                "inicio_semana": bool(datos.get("inicio_semana")),
+                "clima": datos.get("clima", "templado"),
+                "oferta_carne": bool(datos.get("oferta_carne")),
+                "equipo": datos.get("equipo", "normal"),
+                "restriccion": bool(datos.get("restriccion")),
+                "hechos_extra": list(datos.get("hechos_extra") or []),
+            },
+            "hechos_iniciales": list(base_hechos.hechos_iniciales),
+            "hechos_finales": hechos_finales,
+            "traza": list(motor.traza),
+            "recomendaciones": list(motor.recomendaciones),
+            "platos": propuesta["platos"],
+            "descartados": propuesta["descartados"],
+            "tips_operativos": propuesta["tips_operativos"],
+            "recomendaciones_experta": propuesta["recomendaciones_experta"],
+            "contingencia_automatica": base_hechos.hubo_contingencia_automatica(),
+            "platos_usados_rotacion": list(ESTADO_SERVIDOR["platos_usados"]),
+        }
+        ESTADO_SERVIDOR["menu_del_dia"] = resultado
+        return resultado
 
 
 class ChatbotHTTPHandler(BaseHTTPRequestHandler):
@@ -124,12 +137,15 @@ class ChatbotHTTPHandler(BaseHTTPRequestHandler):
         if not os.path.exists(ruta):
             self.send_error(404, "Archivo no encontrado")
             return
-        with open(ruta, "rb") as f:
-            contenido = f.read()
+        with open(ruta, "rb") as archivo:
+            contenido = archivo.read()
         self.send_response(200)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(contenido)))
-        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+        self.send_header(
+            "Cache-Control",
+            "no-store, no-cache, must-revalidate, max-age=0",
+        )
         self.end_headers()
         self.wfile.write(contenido)
 
@@ -143,11 +159,15 @@ class ChatbotHTTPHandler(BaseHTTPRequestHandler):
             self._servir_archivo("script.js", "application/javascript; charset=utf-8")
         elif ruta_limpia == "/api/estado":
             aprendido = cargar_conocimiento_aprendido()
+            with _LOCK_ESTADO:
+                menu_actual = ESTADO_SERVIDOR["menu_del_dia"]
             self._enviar_json(
                 {
                     "hechos_personalizados": aprendido.get("hechos_personalizados", {}),
                     "reglas_platos": aprendido.get("reglas_platos", []),
-                    "menu_del_dia": ESTADO_SERVIDOR["menu_del_dia"],
+                    "menu_del_dia": menu_actual,
+                    "total_reglas_operativas": TOTAL_REGLAS_OPERATIVAS,
+                    "total_reglas_platos": TOTAL_REGLAS_PLATOS,
                 }
             )
         else:
@@ -163,6 +183,10 @@ class ChatbotHTTPHandler(BaseHTTPRequestHandler):
             self._enviar_json({"ok": False, "error": "JSON inválido"}, status=400)
             return
 
+        if not isinstance(datos, dict):
+            self._enviar_json({"ok": False, "error": "Se esperaba un objeto JSON"}, status=400)
+            return
+
         if ruta_limpia == "/api/recomendar":
             menu = procesar_recomendacion(datos)
             self._enviar_json(menu)
@@ -170,7 +194,10 @@ class ChatbotHTTPHandler(BaseHTTPRequestHandler):
             nombre_plato = (datos.get("nombre_plato") or "").strip()
             descripcion_plato = (datos.get("descripcion_plato") or "").strip()
             if not nombre_plato or not descripcion_plato:
-                self._enviar_json({"ok": False, "error": "Faltan datos obligatorios del plato"}, status=400)
+                self._enviar_json(
+                    {"ok": False, "error": "Faltan datos obligatorios del plato"},
+                    status=400,
+                )
                 return
             nueva_regla = guardar_nuevo_aprendizaje(
                 condicion_codigo=datos.get("condicion_codigo", "C"),
@@ -194,7 +221,8 @@ class ChatbotHTTPHandler(BaseHTTPRequestHandler):
     def do_DELETE(self):
         ruta_limpia = self.path.split("?")[0]
         if ruta_limpia == "/api/menu":
-            ESTADO_SERVIDOR["menu_del_dia"] = None
+            with _LOCK_ESTADO:
+                ESTADO_SERVIDOR["menu_del_dia"] = None
             self._enviar_json({"ok": True})
         elif ruta_limpia.startswith("/api/aprender/"):
             regla_id = ruta_limpia.split("/api/aprender/")[1].strip()
@@ -207,6 +235,12 @@ class ChatbotHTTPHandler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     url = f"http://localhost:{PORT}"
+    try:
+        servidor = ThreadingHTTPServer(("127.0.0.1", PORT), ChatbotHTTPHandler)
+    except OSError as error:
+        print(f"No se pudo iniciar el servidor en el puerto {PORT}: {error}")
+        raise SystemExit(1)
+
     print("====================================================")
     print(" 🍲 CHEFBOT - ASESOR VIRTUAL GASTRONÓMICO (HTML/CSS)")
     print(f" 🚀 Servidor corriendo en: {url}")
@@ -217,7 +251,6 @@ if __name__ == "__main__":
     except Exception:
         pass
 
-    servidor = ThreadingHTTPServer(("127.0.0.1", PORT), ChatbotHTTPHandler)
     try:
         servidor.serve_forever()
     except KeyboardInterrupt:
