@@ -1,5 +1,5 @@
 """
-Script de prueba en consola del Asesor Virtual Gastronómico.
+Script prueba en consola del Asesor Virtual Gastronómico.
 
 Demuestra el funcionamiento separado de la Base de Hechos (`base_hechos.py`)
 y el Motor de Inferencia (`motor.py`).
